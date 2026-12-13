@@ -1,0 +1,1567 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT-0
+"""Cliente S3 de uso interno do plugin PVE e cadastro de credenciais."""
+import argparse
+import concurrent.futures
+import contextlib
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import math
+from pathlib import Path
+import re
+import shutil
+import signal
+import threading
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from urllib.parse import urlsplit
+
+# O pacote executa com -IS. O laboratório usa o ambiente virtual dos testes.
+if sys.flags.no_site:
+    sys.path.extend(["/usr/lib/sufficit-s3/sdk", "/usr/lib/sufficit-s3"])
+else:
+    sys.path.append(str(Path(__file__).resolve().parents[1] / "lib"))
+
+import boto3
+from s3transfer.utils import ReadFileChunk, signal_not_transferring, signal_transferring
+from botocore import UNSIGNED
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+
+SECRETS = Path("/etc/pve/priv/sufficit-s3")
+CACHE = Path("/var/cache/sufficit-s3")
+ADMIN = "/usr/libexec/sufficit-s3-admin"
+ARCHIVE = re.compile(
+    r"vzdump-(qemu|lxc)-([1-9][0-9]{2,8})-[0-9]{4}_[0-9]{2}_[0-9]{2}-"
+    r"[0-9]{2}_[0-9]{2}_[0-9]{2}\.(vma|tar)(?:\.(?:zst|lzo|gz|bz2))?"
+)
+MiB = 1024 * 1024
+
+
+def require(test, message):
+    if not test:
+        raise ValueError(message)
+
+
+def check_name(name):
+    match = ARCHIVE.fullmatch(name)
+    require(match and (match[1] == "qemu") == (match[3] == "vma"), "Nome de backup inválido")
+    return match
+
+
+def validate(req):
+    require(re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", req["id"]), "ID inválido")
+    endpoint = req["endpoint"]
+    url = urlsplit(endpoint)
+    require(re.fullmatch(r"https?://[a-zA-Z0-9.-]+(?::[0-9]+)?", endpoint)
+            and url.hostname and ".." not in url.hostname and url.port != 0
+            and (url.scheme == "https" or url.hostname == "127.0.0.1"),
+            "Use a URL HTTPS do endpoint sem barra final, caminho ou credenciais")
+    require(re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", req["bucket"])
+            and ".." not in req["bucket"], "Bucket inválido")
+    require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", req["region"]), "Região inválida")
+    prefix = req["prefix"]
+    require(len(prefix) <= 256 and all(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", p)
+            for p in prefix.split("/")), "Prefixo inválido")
+    require(req["style"] in ("path", "virtual"), "Estilo de URL inválido")
+    return {k: req[k] for k in ("endpoint", "region", "bucket", "prefix", "style")}
+
+
+def credentials(args):
+    scope = validate(vars(args))
+    require(os.geteuid() == 0, "Execute como root")
+    require(SECRETS.parent.is_dir(), "pmxcfs indisponível")
+    SECRETS.mkdir(mode=0o700, exist_ok=True)
+    dest = SECRETS / (args.id + ".json")
+    require(args.replace or not dest.exists(), "Credencial existente. Use --replace para trocar")
+    if getattr(args, "google_oauth", False):
+        import gcs_oauth
+        gcs_oauth.validate_target(scope)
+        account = gcs_oauth.load_key(args.id, private_json, CACHE)["client_email"]
+        pair = {"google_account": account}
+    elif args.stdin:
+        require(not sys.stdin.isatty(), "Use um pipe protegido para --stdin")
+        pair = dict(access=sys.stdin.readline().strip(), secret=sys.stdin.readline().strip())
+    else:
+        pair = dict(access=getpass.getpass("Access key: ").strip(),
+                    secret=getpass.getpass("Secret key: ").strip())
+    require(all(pair.values()), "Credenciais obrigatórias")
+    request = dict(scope, id=args.id, **pair,
+                   action="credential-replace" if args.replace else "credential-add")
+    report = credential_request(request)
+    for node in report.get("nodes", []):
+        print(node["node"], node["state"], node["stage"], file=sys.stderr)
+    require(report["state"] == "verified", "Falha na validação. Credencial preservada.")
+
+
+def write_json(dest, value):
+    f = tempfile.NamedTemporaryFile(dir=dest.parent, mode="w", delete=False)
+    tmp = Path(f.name)
+    try:
+        with f:
+            json.dump(value, f)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def private_json(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "r") as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o077, "Permissões inseguras na credencial")
+        return json.load(f)
+
+
+def read_sample(path, scope):
+    try:
+        data = private_json(path)
+        if data.get("scope") == scope:
+            return data
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return {}
+
+
+def capacity(req, details=False):
+    scope = validate(req)
+    now = time.time()
+    index = read_sample(CACHE / req["id"] / "usage.json", scope)
+    result = {"source": "unknown", "total": 0, "avail": 0, "used": 0}
+    if 0 <= now - index.get("at", 0) < 300:
+        used = index["bytes"]
+        total = req.get("quota_gb", 0) * 10**9
+        result.update(backup_bytes=used, backups=index["count"], indexed_at=index["at"],
+                      total=total, used=used, avail=max(0, total - used),
+                      source="quota" if total else "catalog")
+    if details:
+        # A estimativa do plano nunca determina os campos nativos total/avail.
+        result.update(quota_bytes=req.get("quota_gb", 0) * 10**9,
+                      cache_warn_bytes=req.get("cache_warn_gb", 0) * 10**9)
+        if req.get("capacity_mode", "auto") == "auto" and req.get("plan_gb") and not result["quota_bytes"]:
+            result["plan_bytes"] = req["plan_gb"] * 10**9
+        result.update(cache_stats(req))
+    return result
+
+
+def usage_samples(saved, now, used):
+    # Última medição completa de cada dia UTC, incluindo dias sem crescimento.
+    today = now // 86400
+    samples = [[t, v] for t, v in saved.get("samples", []) if today-29 <= t // 86400 < today]
+    return samples + [[now, used]]
+
+
+def forecast(req):
+    sample = read_sample(CACHE / req["id"] / "usage.json", validate(req))
+    if not 0 <= time.time() - sample.get("at", 0) < 300:
+        return {}
+    used = sample["bytes"]
+    total = req.get("quota_gb", 0) * 10**9
+    limit = total
+    if not limit and req.get("capacity_mode", "auto") == "auto":
+        limit = req.get("plan_gb", 0) * 10**9
+    points = sample.get("samples", [])
+    result = dict(samples=len(points), limit=limit, estimated=not bool(total))
+    if not limit:
+        return result
+    if used >= limit:
+        return dict(result, days=0)
+    if len(points) < 3 or points[-1][0] - points[0][0] < 2 * 86400:
+        return result
+    elapsed = points[-1][0] - points[0][0]
+    delta = points[-1][1] - points[0][1]
+    if delta <= 0:
+        return dict(result, growing=False)
+    return dict(result, growing=True, bytes_day=round(delta * 86400 / elapsed),
+                days=math.ceil((limit - used) * elapsed / (delta * 86400)))
+
+
+def cache_stats(req):
+    disk = shutil.disk_usage(CACHE)
+    allocated = reserved = 0
+    # O espaço de jobs e restaurações é compartilhado por todos os storages no nó.
+    for folder, _, names in os.walk(CACHE, followlinks=False):
+        rel = Path(folder).relative_to(CACHE).parts
+        if not rel or (rel[0] != "jobs" and rel[1:2] != ("restore",)):
+            continue
+        pending = used = 0
+        for name in names:
+            path = Path(folder) / name
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if name in (".reserve", ".restore-reserve"):
+                    data = private_json(path)
+                    if name == ".reserve" or Path(f"/proc/{int(data['pid'])}").exists():
+                        pending = data["bytes"] + data["baseline"]
+                elif not name.endswith((".cache.json", ".lock")):
+                    used += info.st_blocks * 512
+            except FileNotFoundError:
+                continue
+        # Contabilizar uma única vez os blocos já gravados da reserva.
+        allocated += used
+        reserved += max(0, pending - used)
+    reserve = req.get("cache_reserve_gb", 2) * 10**9
+    limit = req.get("cache_max_gb", 0) * 10**9
+    available = disk.free - reserve - reserved
+    if limit:
+        available = min(available, limit - allocated - reserved)
+    return dict(cache_total=disk.total, cache_used=disk.used, cache_free=disk.free,
+                cache_files=allocated, cache_reserved=reserved, cache_available=max(0, available),
+                cache_max_bytes=limit, cache_reserve_bytes=reserve, cache_ttl_hours=req.get("cache_ttl_hours", 24))
+
+
+def reserve_space(req, marker, size):
+    # A decisão e a publicação da reserva são indivisíveis para os jobs locais.
+    require(type(size) is int and size >= 0, "Estimativa inválida")
+    fd = os.open(CACHE / ".allocation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stats = cache_stats(req)
+        require(size <= stats["cache_available"] and stats["cache_free"] >= stats["cache_reserve_bytes"],
+                f"Cache sem espaço. Necessários {size / 1e9:.2f} GB, "
+                f"disponíveis {stats['cache_available'] / 1e9:.2f} GB após reservas e limites.")
+        baseline = sum(p.lstat().st_blocks * 512 for p in marker.parent.iterdir()
+                       if not p.name.endswith((".lock", ".cache.json")) and p.is_file())
+        write_json(marker, {"bytes": size, "pid": os.getpid(), "baseline": baseline})
+
+
+def admit_backup(req):
+    require(re.fullmatch("[0-9a-f-]{36}", req["job"]), "Job inválido")
+    folder = CACHE / "jobs" / req["job"]
+    require(private_json(folder / ".job")["id"] == req["id"], "Job de outro storage")
+    estimate = req["estimate"]
+    if req.get("age_recipient"):
+        age_identity(req, req["age_recipient"])
+        estimate += estimate * 101 // 100 + MiB
+    reserve_space(req, folder / ".reserve", estimate)
+
+
+# age é uma dependência opcional do nó. A chave privada nunca entra no RPC.
+AGE = "/usr/bin/age"
+AGE_KEYGEN = "/usr/bin/age-keygen"
+RECIPIENT = re.compile(r"age1[ac-hj-np-z02-9]{58}")
+
+
+def age_identity(req, recipient):
+    require(isinstance(recipient, str) and RECIPIENT.fullmatch(recipient),
+            "Destinatário age X25519 inválido")
+    require(os.access(AGE, os.X_OK) and os.access(AGE_KEYGEN, os.X_OK),
+            "Instale age em cada nó habilitado")
+    key = SECRETS / (req["id"] + "." + recipient + ".age")
+    try:
+        with os.fdopen(os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            mode = os.fstat(f.fileno())
+            require(stat.S_ISREG(mode.st_mode) and mode.st_uid == os.geteuid()
+                    and not mode.st_mode & 0o077 and mode.st_size < 4096,
+                    "Arquivo de identidade age inseguro")
+            lines = [s.strip() for s in f if s.strip() and not s.lstrip().startswith(b"#")]
+    except OSError:
+        raise ValueError("Identidade age indisponível para este armazenamento") from None
+    require(len(lines) == 1 and re.fullmatch(rb"AGE-SECRET-KEY-1[A-Z0-9]+", lines[0]),
+            "Use uma identidade age X25519 nativa")
+    result = subprocess.run([AGE_KEYGEN, "-y"], input=lines[0]+b"\n", timeout=8, capture_output=True)
+    require(result.returncode == 0 and result.stdout.strip() == recipient.encode(),
+            "Identidade age não corresponde à chave pública")
+    return key
+
+
+def age_file(source, target, args, budget=None):
+    # A transformação é local e atômica. Somente um arquivo final pode ir ao S3.
+    digest = hashlib.sha256()
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            with open(source, "rb", opener=no_follow) as data, subprocess.Popen(
+                    [AGE, *args], stdin=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+                try:
+                    while chunk := child.stdout.read(MiB):
+                        if budget:
+                            budget.tick()
+                        out.write(chunk)
+                        digest.update(chunk)
+                    require(child.wait(timeout=15) == 0, "Falha ao processar o arquivo com age")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            out.close()
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return digest.hexdigest()
+
+
+def prepare_encrypted(req, state, source, sha, tracker, budget):
+    recipient = state["recipient"]
+    age_identity(req, recipient)
+    encrypted = source.with_name(source.name + ".age")
+    meta = state["meta"]
+    tracker.stage("encrypt", encrypted=True, done=0)
+    if "encrypted_identity" in state:
+        require(cache_identity(encrypted) == state["encrypted_identity"] and
+                meta["plain_sha256"] == sha and meta["age"] == recipient,
+                "Cópia criptografada ou arquivo local alterado")
+        digest = hashlib.sha256()
+        with open(encrypted, "rb", opener=no_follow) as f:
+            while chunk := f.read(MiB):
+                budget.tick()
+                digest.update(chunk)
+        require(digest.hexdigest() == meta["sha256"], "Cópia criptografada divergente")
+    else:
+        require(not state["parts"] and not state["uploaded"], "Envio incompatível com criptografia")
+        marker = source.parent / ".restore-reserve"
+        if not (source.parent / ".reserve").exists():
+            reserve_space(req, marker, state["identity"][2] * 101 // 100 + MiB)
+        try:
+            cipher_sha = age_file(source, encrypted, ["-r", recipient], budget)
+        finally:
+            marker.unlink(missing_ok=True)
+        state["encrypted_identity"] = cache_identity(encrypted)
+        meta.update(age=recipient, plain_sha256=sha, plain_size=state["identity"][2],
+                    size=state["encrypted_identity"][2], sha256=cipher_sha)
+    return encrypted
+
+
+def object_headers(meta):
+    fields = {"sha256": meta["sha256"]}
+    if "age" in meta:
+        fields.update({"age": meta["age"], "plain-sha256": meta["plain_sha256"],
+                       "plain-size": str(meta["plain_size"])})
+    return fields
+
+
+def cache_identity(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Arquivo de cache inválido")
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def stored_keys(req):
+    scope = validate(req)
+    keys = private_json(SECRETS / (req["id"] + ".json"))
+    require(scope == keys["scope"], "Destino diferente do cadastrado na credencial")
+    if keys.get("auth") == "google-oauth":
+        import gcs_oauth
+        gcs_oauth.validate_target(req)
+        require(keys.get("id") == req["id"] and isinstance(keys.get("service_account"), str)
+                and keys["service_account"], "Perfil OAuth inválido")
+        return keys
+    require(all(isinstance(keys.get(k), str) and keys[k].strip() for k in ("access", "secret")),
+            "Credencial incompleta")
+    return keys
+
+
+def google_create_only(request, **kwargs):
+    # A API XML do GCS usa a geração zero para criação condicional.
+    # Converter antes de assinar, sem alterar PUTs comuns ou outros serviços.
+    if request.headers.get("If-None-Match") == "*":
+        del request.headers["If-None-Match"]
+        request.headers["x-goog-if-generation-match"] = "0"
+
+
+def client(req, keys=None):
+    if keys is None:
+        keys = stored_keys(req)
+    short = req["action"] in ("status", "probe")
+    # SDKs novos usam trailers aws-chunked por padrão, incompatíveis com alguns endpoints.
+    os.environ["AWS_REQUEST_CHECKSUM_CALCULATION"] = "when_required"
+    os.environ["AWS_RESPONSE_CHECKSUM_VALIDATION"] = "when_required"
+    google = keys.get("auth") == "google-oauth"
+    config = Config(signature_version=UNSIGNED if google else "s3v4",
+                    s3={"addressing_style": req["style"]},
+                    ignore_configured_endpoint_urls=True, proxies={},
+                    connect_timeout=2 if short else 8, read_timeout=2 if short else 90,
+                    retries={"mode": "standard", "total_max_attempts": 1 if short else 4})
+    auth = {} if google else dict(aws_access_key_id=keys["access"], aws_secret_access_key=keys["secret"])
+    s3 = boto3.client("s3", endpoint_url=req["endpoint"], region_name=req["region"],
+                      config=config, verify="/etc/ssl/certs/ca-certificates.crt", **auth)
+    if google:
+        import gcs_oauth
+        return gcs_oauth.configure(s3, req, keys, private_json, CACHE)
+    if urlsplit(req["endpoint"]).hostname == "storage.googleapis.com":
+        s3.meta.events.register("before-sign.s3.PutObject", google_create_only)
+    return s3
+
+
+def check_node(req, keys):
+    """Leitura de amostra e escrita multipart abortada, sem publicar objetos."""
+    row = dict(state="unreachable", stage="list", read="unchecked")
+    try:
+        store = Store(dict(req, action="probe"), keys)
+        s3, bucket = store.s3, store.bucket
+        start = time.monotonic()
+        prefix = store.prefix + "index/"
+        page = s3.list_objects_v2(Bucket=bucket, Prefix=prefix, MaxKeys=100)
+        row["latency_ms"] = round((time.monotonic() - start) * 1000)
+        row["catalog"] = "ok"
+        row["dump"] = "ok"
+        try:
+            s3.list_objects_v2(Bucket=bucket, Prefix=store.prefix + "dump/", MaxKeys=1)
+        except ClientError as exc:
+            row["dump"] = "denied" if exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 403 else "unknown"
+        except (BotoCoreError, OSError):
+            row["dump"] = "unknown"
+        row["stage"] = "read"
+        row["read"] = "empty"
+        for entry in page.get("Contents", []):
+            key = entry["Key"]
+            name = key[len(prefix):-5]
+            if not (key.startswith(prefix) and key.endswith(".json") and ARCHIVE.fullmatch(name)):
+                continue
+            meta = store.read(name)
+            obj = s3.get_object(Bucket=bucket, Key=store.data(name, meta), Range="bytes=0-0")
+            with contextlib.closing(obj["Body"]) as body:
+                require(len(body.read(1)) == 1, "Amostra indisponível")
+            row["read"] = "ok"
+            break
+        if row["read"] == "empty" and (page.get("Contents") or page.get("IsTruncated")):
+            row["read"] = "no-sample"
+        row["stage"] = "create"
+        test_key = store.prefix + "dump/" + uuid.uuid4().hex + "/.connection-test"
+        uid = s3.create_multipart_upload(Bucket=bucket, Key=test_key)["UploadId"]
+        row["create"] = "ok"
+        upload = dict(Bucket=bucket, Key=test_key, UploadId=uid)
+        try:
+            row["stage"] = "upload"
+            payload = bytes(5 * MiB)
+            start = time.monotonic()
+            s3.upload_part(**upload, PartNumber=1, Body=payload)
+            row["part"] = "ok"
+            row["bytes_per_second"] = int(len(payload) / max(0.001, time.monotonic() - start))
+        finally:
+            try:
+                s3.abort_multipart_upload(**upload)
+                row["abort"] = "ok"
+            except (BotoCoreError, ClientError, OSError):
+                row["stage"] = "abort"
+                raise
+        row.update(state="verified", stage="done")
+    except ClientError:
+        row["state"] = "rejected"
+    except (ValueError, KeyError, TypeError):
+        row["state"] = "invalid"
+    except (BotoCoreError, OSError):
+        row["state"] = "unreachable"
+    return row
+
+
+def cluster_nodes(req):
+    # A topologia e os comandos SSH vêm do PVE local, nunca do cliente HTTP.
+    data = dict(validate(req), id=req["id"], nodes=req.get("nodes"))
+    proc = subprocess.run([ADMIN, "nodes"], input=json.dumps(data).encode(), capture_output=True,
+                          timeout=5, check=True)
+    targets = json.loads(proc.stdout)
+    require(isinstance(targets, dict) and targets, "Nenhum nó selecionado")
+    return targets
+
+
+def cluster_check(req, keys):
+    targets = cluster_nodes(req)
+    probe = dict(validate(req), id=req["id"], action="credential-probe")
+    if "access" in req:
+        probe.update(access=keys["access"], secret=keys["secret"])
+    elif "google_account" in req:
+        probe["google_account"] = keys["service_account"]
+
+    def worker(node):
+        ssh = targets[node]
+        if ssh is None:
+            return dict(node=node, state="offline", stage="node", read="unchecked")
+        if not ssh:
+            return dict(check_node(req, keys), node=node)
+        try:
+            require(ssh[0] == "/usr/bin/ssh", "Transporte inválido")
+            cmd = [*ssh, "/usr/libexec/sufficit-s3", "rpc"]
+            response = subprocess.run(cmd, input=json.dumps(probe).encode(), capture_output=True,
+                                      timeout=19, check=True)
+            result = json.loads(response.stdout)["result"]
+            require(result.get("stage") in ("list", "read", "create", "upload", "abort", "done"),
+                    "Resposta de diagnóstico inválida")
+            require(result.get("state") in ("verified", "unreachable", "invalid", "rejected")
+                    and (result["state"] != "verified" or result["stage"] == "done"), "Estado inválido")
+            row = dict(node=node, state=result["state"], stage=result["stage"], read=result["read"])
+            for field in ("catalog", "create", "part", "abort"):
+                if result.get(field) == "ok":
+                    row[field] = "ok"
+            if result.get("dump") in ("ok", "denied", "unknown"):
+                row["dump"] = result["dump"]
+            for field in ("latency_ms", "bytes_per_second"):
+                if field in result:
+                    row[field] = int(result[field])
+            return row
+        except (subprocess.SubprocessError, OSError, KeyError, AttributeError, ValueError, TypeError):
+            return dict(node=node, state="unreachable", stage="node", read="unchecked")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        rows = list(pool.map(worker, sorted(targets)))
+    state = next((r["state"] for r in rows if r["state"] != "verified"), "verified")
+    return dict(state=state, nodes=rows, checked_at=int(time.time()))
+
+
+def credential_request(req):
+    """Retorna somente estado e, na consulta local, o sufixo público do ID."""
+    op = req["action"]
+    scope = validate(req)
+    require(scope["endpoint"].startswith("https://"), "Use HTTPS para as credenciais")
+    dest = SECRETS / (req["id"] + ".json")
+    google = "google_account" in req
+    supplied = google or "access" in req or "secret" in req
+    if google:
+        import gcs_oauth
+        gcs_oauth.validate_target(req)
+        require(op != "credential-info" and not ("access" in req or "secret" in req)
+                and isinstance(req["google_account"], str) and req["google_account"],
+                "Perfil de conta Google inválido")
+        if op == "credential-add" and dest.exists():
+            return {"state": "exists"}
+        keys = dict(id=req["id"], scope=scope, auth="google-oauth",
+                    service_account=req["google_account"])
+    elif supplied:
+        require(op != "credential-info" and all(
+            isinstance(req.get(k), str) and re.fullmatch(r"[!-~]{1,512}", req[k])
+            for k in ("access", "secret")), "Informe o par de chaves completo")
+        if op == "credential-add" and dest.exists():
+            return {"state": "exists"}
+        keys = dict(scope=scope, access=req["access"], secret=req["secret"])
+    else:
+        require(op != "credential-replace", "Par de chaves obrigatório")
+        try:
+            keys = stored_keys(req)
+        except FileNotFoundError:
+            return {"state": "missing"}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {"state": "invalid"}
+    if op == "credential-probe":
+        return check_node(req, keys)
+    last = CACHE / req["id"] / "last-check.json"
+    if op == "credential-info":
+        result = {"state": "configured"}
+        if keys.get("auth") == "google-oauth":
+            result["auth"] = "google-oauth"
+        elif len(keys["access"]) >= 8 and re.fullmatch(r"[A-Za-z0-9_-]{4}", keys["access"][-4:]):
+            result["suffix"] = keys["access"][-4:]
+        saved = read_sample(last, scope)
+        if saved and saved.get("version") == dest.stat().st_mtime_ns:
+            result["last_check"] = saved["report"]
+        return result
+
+    report = cluster_check(req, keys)
+    saving = supplied and op in ("credential-add", "credential-replace")
+    if saving and report["state"] == "verified":
+        require(SECRETS.parent.is_dir(), "pmxcfs indisponível")
+        SECRETS.mkdir(mode=0o700, exist_ok=True)
+        write_json(dest, keys)
+    if not supplied or (saving and report["state"] == "verified"):
+        try:
+            last.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            write_json(last, dict(scope=scope, version=dest.stat().st_mtime_ns, report=report))
+        except OSError:
+            pass  # A falha de histórico local não desfaz uma troca já concluída.
+    return report
+
+
+def checksum(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def file_in_use(path):
+    # Procura leitores como tar e vma, que já não mantêm o lock do plugin.
+    inode = path.stat()
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            for fd in (proc / "fd").iterdir():
+                try:
+                    if os.path.samestat(inode, fd.stat()):
+                        return True
+                except FileNotFoundError:
+                    continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return False
+
+
+# Um ponto de retomada só nasce quando o PVE entrega o dump finalizado
+# a _publish. Arquivos isolados ou apenas marcados como falhos não bastam.
+PART_SIZE = 32 * MiB
+JOB = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+
+
+# O relógio monotônico é comum a todos os processos deste nó.
+RATE_DIR = Path("/run/sufficit-s3")
+IDLE_SECONDS = 900
+
+
+HISTORY_LIMIT = 100
+
+
+def process_marker(pid):
+    try:
+        start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + start
+    except (OSError, IndexError):
+        return None
+
+
+def transfer_rows(root, scope):
+    # Dados locais. Uma queda de energia ou um SIGKILL deixa a última amostra.
+    rows = []
+    for path in (root / "transfers").glob("*.json"):
+        row = read_sample(path, scope)
+        if row and isinstance(row.get("started"), int) and isinstance(row.get("pid"), int) and "state" in row:
+            if row["state"] == "running" and (not row.get("marker") or
+                    process_marker(row["pid"]) != row["marker"]):
+                row.update(state="interrupted", speed=0)
+            rows.append((path, row))
+    return sorted(rows, key=lambda x: (x[1]["started"], x[1].get("started_ns", 0)), reverse=True)
+
+
+def transfer_status(req):
+    history, active = [], []
+    for _, row in transfer_rows(CACHE / req["id"], validate(req)):
+        public = {k: row[k] for k in ("name", "stage", "started", "direction", "size", "done",
+                  "speed", "seconds", "state", "retries", "retry", "error", "encrypted", "transferred")}
+        (active if row["state"] == "running" else history).append(public)
+    return dict(uploads=[x for x in active if x["direction"] == "upload"],
+                history=history[:HISTORY_LIMIT], provider=urlsplit(req["endpoint"]).hostname)
+
+
+def error_kind(exc):
+    # Nunca persistir texto de exceção, caminhos, URLs assinadas ou credenciais.
+    if isinstance(exc, ClientError):
+        code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        return "HTTP " + str(code) if type(code) is int else "S3"
+    if isinstance(exc, (BotoCoreError, TimeoutError)):
+        return "network"
+    return "local"
+
+
+class Transfer:
+    """Um registro privado por tentativa, sem serviço ou cron de coleta."""
+
+    def __init__(self, req, direction):
+        self.home = CACHE / req["id"]
+        self.path = self.home / "transfers" / (uuid.uuid4().hex + ".json")
+        self.lock = threading.Lock()
+        self.start = self.network_start = time.monotonic()
+        self.last = None
+        self.initial = 0
+        started_ns = time.time_ns()
+        self.row = dict(scope=validate(req), name=req["name"], direction=direction,
+                        stage="check", size=0, done=0, speed=0, seconds=0, retries=0,
+                        transferred=0, retry=bool(req.get("retry")), state="running",
+                        pid=os.getpid(), marker=process_marker(os.getpid()),
+                        started=started_ns // 10**9, started_ns=started_ns, error="", encrypted=False)
+
+    def save(self, force=False):
+        now = time.monotonic()
+        if not force and self.last is not None and now - self.last < 1:
+            return
+        self.last = now
+        self.row["seconds"] = int(now - self.start)
+        if self.row["stage"] in ("upload", "download"):
+            net = max(0, self.row["done"] - self.initial)
+            self.row.update(transferred=net, speed=int(net / max(0.01, now-self.network_start)))
+        with contextlib.suppress(OSError):
+            write_json(self.path, self.row)
+
+    def stage(self, stage, **values):
+        with self.lock:
+            if stage in ("upload", "download"):
+                self.initial = values.get("done", 0)
+                self.network_start = time.monotonic()
+            self.row.update(stage=stage, **values)
+            self.save(True)
+
+    def progress(self, bytes_transferred):
+        with self.lock:
+            self.row["done"] = min(self.row["size"], max(self.initial, self.row["done"] + bytes_transferred))
+            self.save()
+
+    def attempt(self, request, **kwargs):
+        # O botocore cria outra requisição para cada repetição automática.
+        if request.context.get("retries", {}).get("attempt", 1) > 1:
+            with self.lock:
+                self.row["retries"] += 1
+
+    def __enter__(self):
+        with contextlib.suppress(OSError):
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.save(True)
+        return self
+
+    def __exit__(self, _, exc, tb):
+        self.row.update(state="failed" if exc else "ok", error=error_kind(exc) if exc else "")
+        self.save(True)
+        with contextlib.suppress(OSError):
+            finished = [p for p, r in transfer_rows(self.home, self.row["scope"]) if r["state"] != "running"]
+            for path in finished[HISTORY_LIMIT:]:
+                path.unlink(missing_ok=True)
+
+
+class UploadBudget:
+    """Reserva intervalos por nó e storage, inclusive entre processos e reenvios."""
+
+    def __init__(self, req):
+        self.tracker = None
+        self.rate = int(req.get("upload_mbps", 0)) * 125000
+        self.watch = req.get("action") == "upload" and __name__ == "__main__"
+        self.last = 0
+        if self.rate:
+            RATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.path = RATE_DIR / (req["id"] + ".rate")
+
+    def tick(self):
+        now = time.monotonic()
+        if self.watch and now - self.last >= 1:
+            signal.alarm(IDLE_SECONDS)
+            self.last = now
+
+    def __call__(self, bytes_transferred):
+        # Os callbacks de seek do SDK podem ser negativos em uma repetição.
+        if bytes_transferred <= 0:
+            return
+        self.tick()
+        if not self.rate:
+            return
+        with os.fdopen(os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+b") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            now = time.monotonic()
+            start = max(now, float(f.read(64) or 0))
+            finish = start + bytes_transferred / self.rate
+            f.seek(0)
+            f.write(str(finish).encode())
+            f.truncate()
+        # Não segurar o lock durante a espera de outra transferência.
+        delay = finish - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+
+def part_plan(size, rate, workers):
+    require(1 <= workers <= 8 and 0 <= rate <= 125000000000, "Parâmetros de envio inválidos")
+    # Alvo de 30 s por parte com a banda disponível para um único backup.
+    minimum = max(5, (size + 10000 * MiB - 1) // (10000 * MiB)) * MiB
+    require(minimum <= 5 * 1024 * MiB, "Arquivo excede o limite multipart")
+    target = PART_SIZE
+    if rate:
+        workers = min(workers, max(1, rate * 30 // minimum))
+        target = min(target, rate * 30 // (workers * MiB) * MiB)
+    return max(minimum, target), workers
+
+
+def job_folder(job):
+    require(JOB.fullmatch(job), "Job inválido")
+    folder = CACHE / "jobs" / job
+    info = folder.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o077, "Diretório de job inválido")
+    return folder
+
+
+def load_transfer(req, path):
+    saved = private_json(path)
+    require(saved["id"] == req["id"] and saved["scope"] == validate(req)
+            and saved["job"] == path.parent.name and path.name == saved["meta"]["name"] + ".upload.json",
+            "Registro de outro destino ou job")
+    check_name(saved["meta"]["name"])
+    return saved
+
+
+def busy_job(folder, saved):
+    # Uma queda do nó pode deixar o marcador do hook de uma inicialização anterior.
+    return (folder / ".job").exists() and saved["boot"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def pending(req):
+    items = []
+    for folder in (CACHE / "jobs").iterdir():
+        if not JOB.fullmatch(folder.name) or folder.is_symlink() or not folder.is_dir():
+            continue
+        for path in job_folder(folder.name).glob("*.upload.json"):
+            try:
+                info = private_json(path)
+                if info["id"] != req["id"] or info["scope"] != validate(req):
+                    continue
+                saved = load_transfer(req, path)
+            except FileNotFoundError:
+                continue  # o hook acabou de confirmar e limpar o envio
+            if busy_job(folder, saved):
+                continue
+            meta = saved["meta"]
+            items.append(dict(job=folder.name, name=meta["name"], size=meta["size"],
+                              parts=len(saved["parts"]), uploaded=saved["uploaded"]))
+    return items
+
+
+def upload_request(req):
+    check_name(req["name"])
+    with Transfer(req, "upload") as tracker:
+        return send_backup(req, tracker)
+
+
+def send_backup(req, tracker):
+    name = req["name"]
+    check_name(name)
+    scope = validate(req)
+    folder = job_folder(req["job"])
+    source = folder / name
+    journal = folder / (name + ".upload.json")
+    with open(source, "rb", opener=no_follow) as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        identity = cache_identity(source)
+        require(identity[2] > 0 and os.path.samestat(source.stat(), os.fstat(stream.fileno())),
+                "Dump vazio ou alterado")
+        if not req.get("retry"):
+            active = private_json(folder / ".active")
+            require(private_json(folder / ".job")["id"] == active["id"] == req["id"]
+                    and active["name"] == name, "Job de outro storage ou arquivo")
+        if journal.exists() or req.get("retry"):
+            state = load_transfer(req, journal)
+            if req.get("retry"):
+                require(not busy_job(folder, state), "Job ainda ativo")
+            require(state["identity"] == identity, "Dump alterado desde a primeira tentativa")
+        else:
+            meta = dict(name=name, upload=uuid.uuid4().hex, size=identity[2],
+                        notes=req.get("notes", ""), protected=bool(req.get("protected")))
+            state = dict(id=req["id"], scope=scope, job=req["job"], identity=identity, meta=meta,
+                         boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                         parts=[], uploaded=False, recipient=req.get("age_recipient") or "")
+            write_json(journal, state)
+        require(state.get("recipient", "") == (req.get("age_recipient") or ""),
+                "A política de criptografia mudou desde o início do envio")
+        meta = state["meta"]
+        budget = UploadBudget(req)
+        budget.tracker = tracker
+        tracker.stage("hash", size=identity[2], encrypted=bool(state.get("recipient")))
+        digest = hashlib.sha256()
+        while chunk := stream.read(MiB):
+            budget.tick()
+            digest.update(chunk)
+            tracker.progress(len(chunk))
+        sha = digest.hexdigest()
+        require(cache_identity(source) == identity, "Dump local divergente")
+        payload = source
+        if state.get("recipient"):
+            payload = prepare_encrypted(req, state, source, sha, tracker, budget)
+            require(cache_identity(source) == identity, "Dump local alterado durante criptografia")
+        else:
+            require(meta.setdefault("sha256", sha) == sha, "Dump local divergente")
+        write_json(journal, state)
+        store = Store(req)
+        store.s3.meta.events.register("request-created.s3", tracker.attempt)
+        store.validate_meta(name, meta)
+        existing = store.read(name, optional=True)
+        require(existing is None or existing == meta, "Já existe um backup com esse nome")
+        if not existing and not state["uploaded"]:
+            sent = sum(min(state["width"], meta["size"]-(p["PartNumber"]-1)*state["width"])
+                       for p in state["parts"])
+            tracker.stage("upload", size=meta["size"], done=sent)
+            store.transfer(payload, journal, state, budget)
+            tracker.progress(meta["size"] - tracker.row["done"])
+            tracker.save(True)
+            require(cache_identity(source) == identity and
+                    cache_identity(payload) == state.get("encrypted_identity", identity),
+                    "Dump alterado durante o envio")
+            state["uploaded"] = True
+            write_json(journal, state)
+        require(cache_identity(source) == identity, "Dump alterado durante o envio")
+        tracker.stage("verify", size=meta["size"], done=meta["size"])
+        store.verify(name, meta)
+        return meta
+
+
+def no_follow(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+class DownloadProgress:
+    def __init__(self, req, name, size, tracker=None):
+        self.tracker = tracker
+        self.path = CACHE / req["id"] / "restore" / (name + ".progress")
+        self.data = dict(scope=validate(req), name=name, size=size, pid=os.getpid(), done=0)
+        self.start = time.monotonic()
+        self.last = -1
+        self.lock = threading.Lock()
+
+    def __enter__(self):
+        self(0)
+        return self
+
+    def __exit__(self, *_):
+        self.path.unlink(missing_ok=True)
+
+    def __call__(self, amount):
+        with self.lock:
+            self.data["done"] += amount
+            if self.tracker:
+                self.tracker.progress(amount)
+            elapsed = time.monotonic() - self.start
+            if elapsed - self.last >= 1:
+                self.last = elapsed
+                self.data.update(speed=int(self.data["done"] / max(elapsed, 0.01)), stage="download")
+                write_json(self.path, self.data)
+
+    def verifying(self, stage="verify"):
+        if self.tracker:
+            self.tracker.save(True)
+            self.tracker.stage(stage, done=self.data["size"])
+        self.data.update(stage=stage, done=self.data["size"])
+        write_json(self.path, self.data)
+
+
+def dashboard(req):
+    scope = validate(req)
+    root = CACHE / req["id"]
+    report = read_sample(root / "audit.json", scope)
+    plan = read_sample(root / "audit-schedule.json", scope)
+    transfers = []
+    for path in (root / "restore").glob("*.progress"):
+        row = read_sample(path, scope)
+        if row and Path("/proc", str(row["pid"])).is_dir():
+            transfers.append({k: row[k] for k in ("name", "stage", "size", "done", "speed")})
+    return dict(pending=pending(req) if (CACHE / "jobs").exists() else [],
+                downloads=transfers, scheduled=bool(plan), full=bool(plan.get("full")),
+                **transfer_status(req), forecast=forecast(req),
+                orphans=bool(plan.get("orphans")), report={k:v for k,v in report.items() if k != "scope"})
+
+
+class Store:
+    def __init__(self, req, keys=None):
+        self.req = req
+        self.s3 = client(req, keys)
+        self.bucket = req["bucket"]
+        self.prefix = req["prefix"] + "/"
+        self.cache = CACHE / req["id"] / "restore"
+        self.usage_file = self.cache.parent / "usage.json"
+
+    def index(self, name):
+        check_name(name)
+        return self.prefix + "index/" + name + ".json"
+
+    def data(self, name, meta):
+        check_name(name)
+        require(re.fullmatch("[0-9a-f]{32}", meta["upload"]), "ID de envio inválido")
+        return self.prefix + "dump/" + meta["upload"] + "/" + name
+
+    def read(self, name, optional=False, expected_etag=None):
+        try:
+            obj = self.s3.get_object(Bucket=self.bucket, Key=self.index(name))
+        except ClientError as e:
+            if optional and e.response["Error"]["Code"] in ("NoSuchKey", "404"):
+                return None
+            raise
+        with contextlib.closing(obj["Body"]) as stream:
+            if expected_etag and obj.get("ETag"):
+                require(expected_etag == obj["ETag"], "Índice mudou durante a listagem. Atualize a tela.")
+            body = stream.read(65537)
+            require(len(body) <= 65536, "Índice muito grande")
+            meta = json.loads(body)
+        self.validate_meta(name, meta)
+        return meta
+
+    def validate_meta(self, name, meta):
+        require(isinstance(meta, dict) and meta.get("name") == name
+                and type(meta.get("protected")) is bool and type(meta.get("size")) is int
+                and meta["size"] > 0 and isinstance(meta.get("sha256"), str)
+                and re.fullmatch("[0-9a-f]{64}", meta["sha256"])
+                and isinstance(meta.get("upload"), str), "Índice inválido")
+        self.data(name, meta)
+        if "age" in meta:
+            require(isinstance(meta["age"], str) and RECIPIENT.fullmatch(meta["age"])
+                    and type(meta.get("plain_size")) is int and 0 < meta["plain_size"] < meta["size"]
+                    and re.fullmatch("[a-f0-9]{64}", meta.get("plain_sha256", "")),
+                    "Metadados age inválidos")
+        else:
+            require("plain_size" not in meta and "plain_sha256" not in meta, "Índice age incompleto")
+        notes = meta.get("notes", "")
+        require(isinstance(notes, str) and len(notes.encode()) <= 8192, "Notas inválidas")
+
+    def write(self, meta, *, create=False):
+        self.validate_meta(meta["name"], meta)
+        body = json.dumps(meta, ensure_ascii=False).encode()
+        require(len(body) <= 65536, "Índice muito grande")
+        self.s3.put_object(Bucket=self.bucket, Key=self.index(meta["name"]), Body=body,
+                           ContentType="application/json", **({"IfNoneMatch": "*"} if create else {}))
+
+    def indexes(self):
+        prefix = self.prefix + "index/"
+        pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
+        for page in pages:
+            for item in page.get("Contents", []):
+                require(item["Key"].startswith(prefix), "Chave fora do prefixo do índice")
+                key = item["Key"][len(prefix):]
+                if key.endswith(".json") and ARCHIVE.fullmatch(key[:-5]):
+                    yield key[:-5], item.get("ETag")
+
+    def cached_index(self, name, etag):
+        # Sempre renovar a lista no S3. GET só para ETags novos ou ausentes.
+        if not etag:
+            return self.read(name)
+        path = self.cache.parent / "catalog" / (name + ".json")
+        scope = validate(self.req)
+        saved = read_sample(path, scope)
+        if (saved.get("etag") == etag and isinstance(saved.get("at"), int)
+                and 0 <= time.time() - saved["at"] < 86400):
+            try:
+                self.validate_meta(name, saved["entry"])
+                return saved["entry"]
+            except (ValueError, KeyError, TypeError):
+                pass
+        entry = self.read(name, expected_etag=etag)
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_json(path, dict(scope=scope, at=int(time.time()), etag=etag, entry=entry))
+        except OSError:
+            pass  # Cache indisponível não impede a leitura do catálogo.
+        return entry
+
+    def listing(self, vmid):
+        keys = [(name, tag) for name, tag in self.indexes() if not vmid or check_name(name)[2] == str(vmid)]
+        fresh = self.req.get("fresh")
+        def fetch(pair):
+            name, tag = pair
+            return self.read(name) if fresh else self.cached_index(name, tag)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            result = list(pool.map(fetch, keys))
+        if not vmid and not fresh:
+            current = {name for name, _ in keys}
+            with contextlib.suppress(OSError):
+                for path in (self.cache.parent / "catalog").glob("vzdump-*.json"):
+                    if path.stem not in current and ARCHIVE.fullmatch(path.stem):
+                        path.unlink(missing_ok=True)
+        return result
+
+    def refresh_usage(self, req):
+        # Consulta de disponibilidade curta, sem baixar os dumps nem listar dump/.
+        self.s3.list_objects_v2(Bucket=self.bucket, Prefix=self.prefix + "index/", MaxKeys=1)
+        self.usage_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = self.usage_file.with_suffix(".lock")
+        with os.fdopen(os.open(lock, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            scope = validate(req)
+            saved = read_sample(self.usage_file, scope)
+            if 0 <= time.time() - saved.get("at", 0) < 55:
+                return
+            # Limita os GETs por consulta. Mantém tamanhos verificados por ETag entre
+            # consultas, mas nunca publica um total parcial como uso do catálogo.
+            previous = saved.get("entries", {})
+            entries = {}
+            deadline = time.monotonic() + 1.5
+            try:
+                for name, etag in self.indexes():
+                    if etag and name in previous and previous[name][0] == etag:
+                        entries[name] = previous[name]
+                    else:
+                        if time.monotonic() >= deadline:
+                            saved.update(scope=scope, entries={**previous, **entries})
+                            write_json(self.usage_file, saved)
+                            return
+                        entries[name] = [etag, self.cached_index(name, etag)["size"]]
+                used = sum(item[1] for item in entries.values())
+                now = int(time.time())
+                write_json(self.usage_file, dict(scope=scope, entries=entries, bytes=used,
+                           count=len(entries), at=now, samples=usage_samples(saved, now, used)))
+            except (BotoCoreError, ClientError, ValueError, KeyError, OSError) as exc:
+                print("Medição do catálogo pendente:", type(exc).__name__, file=sys.stderr)
+
+    def verify(self, name, meta):
+        head = self.s3.head_object(Bucket=self.bucket, Key=self.data(name, meta))
+        require(head["ContentLength"] == meta["size"]
+                and head["Metadata"].get("age") == meta.get("age")
+                and all(head["Metadata"].get(k) == v for k, v in object_headers(meta).items()),
+                "Tamanho ou metadado SHA-256 remoto divergente")
+        return head
+
+    def transfer(self, source, journal, state, budget):
+        meta = state["meta"]
+        obj = dict(Bucket=self.bucket, Key=self.data(meta["name"], meta))
+        headers = object_headers(meta)
+        width, workers = part_plan(meta["size"], budget.rate, int(self.req.get("upload_workers", 3)))
+        # Só contabilizar o corpo HTTP, sem contar leituras locais de assinatura.
+        events = self.s3.meta.events
+        events.register_first("request-created.s3", signal_not_transferring, unique_id="s3upload-not-transferring")
+        events.register_last("request-created.s3", signal_transferring, unique_id="s3upload-transferring")
+
+        def body_chunk(offset, length):
+            stream = open(source, "rb", opener=no_follow)
+            stream.seek(offset)
+            callbacks = [budget]
+            if budget.tracker:
+                callbacks.append(budget.tracker.progress)
+            return ReadFileChunk(stream, length, meta["size"], callbacks, enable_callbacks=False)
+
+        if not state.get("multipart") and meta["size"] < width:
+            with body_chunk(0, meta["size"]) as stream:
+                self.s3.put_object(**obj, Body=stream, Metadata=headers)
+            return
+
+        # Não exigir ListParts. Uma parte aceita cuja resposta se perdeu pode
+        # ser reenviada com o mesmo número e o mesmo conteúdo.
+        if not state.get("multipart"):
+            upload = self.s3.create_multipart_upload(**obj, Metadata=headers)
+            state.update(multipart=upload["UploadId"], width=width)
+            write_json(journal, state)
+        width = state["width"]  # Os números das partes existentes não podem mudar.
+        require(5 * MiB <= width <= 5120 * MiB and meta["size"] <= 10000 * width,
+                "Tamanho de parte inválido")
+        if budget.rate:
+            workers = min(workers, max(1, budget.rate * 30 // width))
+        count = (meta["size"] + width - 1) // width
+        obj["UploadId"] = state["multipart"]
+        parts = {p["PartNumber"]: p for p in state["parts"]}
+        require(len(parts) == len(state["parts"]) and all(1 <= i <= count and p["ETag"]
+                for i, p in parts.items()), "Registro de partes inválido")
+
+        def send(number):
+            with body_chunk((number - 1) * width, width) as data:
+                reply = self.s3.upload_part(**obj, PartNumber=number, Body=data)
+            return dict(PartNumber=number, ETag=reply["ETag"])
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                missing = [i for i in range(1, count + 1) if i not in parts]
+                for start in range(0, len(missing), workers):
+                    batch = [pool.submit(send, i) for i in missing[start:start + workers]]
+                    concurrent.futures.wait(batch)
+                    # Mesmo que uma parte falhe, registre as demais antes de sair.
+                    for task in batch:
+                        if task.exception() is None:
+                            part = task.result()
+                            parts[part["PartNumber"]] = part
+                    state["parts"] = [parts[i] for i in sorted(parts)]
+                    write_json(journal, state)
+                    for task in batch:
+                        task.result()
+            require(cache_identity(source) == state.get("encrypted_identity", state["identity"]),
+                    "Dump alterado durante o envio")
+            self.s3.complete_multipart_upload(**obj, MultipartUpload={"Parts": state["parts"]})
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "NoSuchUpload":
+                raise
+            # Complete pode ter sido confirmado no S3 antes de cair a conexão.
+            try:
+                self.verify(meta["name"], meta)
+            except ClientError as head:
+                if head.response["Error"]["Code"] not in ("404", "NoSuchKey"):
+                    raise
+                state.update(multipart=None, parts=[])
+                write_json(journal, state)
+                raise ValueError("Envio expirado. Repita o reenvio para iniciar outro multipart") from None
+
+    def commit(self, name, meta):
+        # Só o índice torna o backup visível. O plugin mantém o lock do cluster nesta fase.
+        require(meta["name"] == name, "Nome divergente")
+        existing = self.read(name, optional=True)
+        require(existing is None or existing == meta, "Colisão de nome no catálogo")
+        self.verify(name, meta)
+        if existing is None:
+            self.write(meta, create=True)
+        require(self.read(name) == meta, "Não foi possível confirmar o catálogo")
+
+    def check_recovery(self, name, upload):
+        # Somente candidatos de uma varredura concluída no próprio nó.
+        report = read_sample(self.cache.parent / "audit.json", validate(self.req))
+        require(report.get("finished") and not report["errors"] and report["orphan_scan"] == "finished"
+                and any(x["code"] == "unindexed" and x["name"] == name and x["upload"] == upload
+                        for x in report["details"]), "Selecione um candidato de uma auditoria completa")
+        require(self.read(name, optional=True) is None, "Já existe índice para este nome")
+        obj = dict(Bucket=self.bucket, Key=self.data(name, {"upload": upload}))
+        head = self.s3.head_object(**obj)
+        require(head["LastModified"].timestamp() <= time.time() - 86400, "Objeto recente")
+        meta = dict(name=name, upload=upload, sha256=head["Metadata"].get("sha256"),
+                    size=head["ContentLength"], protected=True, notes="")
+        if "age" in head["Metadata"]:
+            h = head["Metadata"]
+            meta.update(age=h["age"], plain_size=int(h["plain-size"]), plain_sha256=h["plain-sha256"])
+        self.validate_meta(name, meta)
+        # O lock do cluster não pode ficar preso durante a leitura do dump.
+        response = self.s3.get_object(**obj, IfMatch=head["ETag"])
+        with contextlib.closing(response["Body"]) as stream:
+            digest = hashlib.sha256()
+            size = 0
+            for chunk in stream.iter_chunks(chunk_size=MiB):
+                size += len(chunk)
+                digest.update(chunk)
+        require(size == meta["size"] and digest.hexdigest() == meta["sha256"],
+                "Integridade do objeto não confirmada")
+        return dict(meta=meta, etag=head["ETag"])
+
+    def recover(self, checked):
+        meta = checked["meta"]
+        name = meta["name"]
+        self.validate_meta(name, meta)
+        require(meta["protected"] and not meta["notes"], "Recuperação sem proteção")
+        require(self.read(name, optional=True) is None, "Já existe índice para este nome")
+        head = self.verify(name, meta)
+        require(head["ETag"] == checked["etag"], "Objeto alterado durante a recuperação")
+        # Nunca substituir o índice. Sem fallback para PUT incondicional.
+        self.write(meta, create=True)
+        require(self.read(name) == meta, "Índice não confirmado")
+        return True
+
+    def restore(self, name):
+        self.cache.mkdir(parents=True, mode=0o700, exist_ok=True)
+        dest = self.cache / name
+        lock_path = self.cache / (name + ".lock")
+        with os.fdopen(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            meta = self.read(name)
+            key = age_identity(self.req, meta["age"]) if "age" in meta else None
+            length = meta.get("plain_size", meta["size"])
+            digest = meta.get("plain_sha256", meta["sha256"])
+            if not (dest.is_file() and not dest.is_symlink() and dest.stat().st_size == length
+                    and checksum(dest) == digest):
+                self.verify(name, meta)
+                with tempfile.TemporaryDirectory(dir=self.cache) as folder:
+                    reserve_space(self.req, Path(folder) / ".restore-reserve",
+                                  meta["size"] + (length if key else 0))
+                    tmp = Path(folder) / "download"
+                    with Transfer(dict(self.req, name=name), "download") as tracker, \
+                            DownloadProgress(self.req, name, meta["size"], tracker) as progress:
+                        tracker.stage("download", size=meta["size"], encrypted=bool(key))
+                        self.s3.meta.events.register("request-created.s3", tracker.attempt)
+                        self.s3.download_file(self.bucket, self.data(name, meta), str(tmp), Callback=progress)
+                        progress.verifying()
+                        require(tmp.stat().st_size == meta["size"] and checksum(tmp) == meta["sha256"],
+                                "Cópia recebida inválida. Confira tamanho e SHA-256")
+                        if key:
+                            progress.verifying("decrypt")
+                            plain = Path(folder) / "plain"
+                            actual = age_file(tmp, plain, ["-d", "-i", str(key)])
+                            require(plain.stat().st_size == length and actual == digest,
+                                    "Falha na conferência após descriptografar")
+                            tmp = plain
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, dest)
+            write_json(self.cache / (name + ".cache.json"), dict(
+                scope=validate(self.req), identity=cache_identity(dest), at=int(time.time()),
+                sha256=meta["sha256"], upload=meta["upload"]))
+
+    def audit(self, full=False, orphans=False):
+        """Somente leitura remota. Um relatório parcial nunca significa acervo íntegro."""
+        root = self.cache.parent
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        report = dict(scope=validate(self.req), started=int(time.time()), full=full,
+                      checked=0, verified_bytes=0, errors=0, candidates=0, recent=0,
+                      details=[], orphan_scan="pending" if orphans else "disabled")
+
+        def issue(code, name="", upload=None):
+            if code not in ("overdue", "low-cache", "empty"):
+                report["candidates" if code == "unindexed" else "errors"] += 1
+            if len(report["details"]) < 100:
+                report["details"].append(dict(code=code, name=name, upload=upload))
+
+        def error_code(e):
+            return e.response["Error"]["Code"] if isinstance(e, ClientError) else type(e).__name__
+
+        errors = (ClientError, BotoCoreError, ValueError, KeyError, TypeError, OSError)
+        path = root / "audit.json"
+        newest = {}
+        hours = self.req.get("max_age_hours", 0)
+        report.update(overdue=0, low_cache=False)
+        with open(root / "audit.lock", "a", opener=no_follow) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            write_json(path, report)
+            try:
+                for name, _ in self.indexes():
+                    try:
+                        meta = self.read(name)
+                        self.verify(name, meta)
+                        if full:
+                            obj = self.s3.get_object(Bucket=self.bucket, Key=self.data(name, meta))
+                            digest = hashlib.sha256()
+                            length = 0
+                            with contextlib.closing(obj["Body"]) as stream:
+                                for chunk in stream.iter_chunks(chunk_size=MiB):
+                                    length += len(chunk)
+                                    digest.update(chunk)
+                            if length != meta["size"] or digest.hexdigest() != meta["sha256"]:
+                                issue("checksum", name)
+                                continue
+                            report["verified_bytes"] += length
+                        if hours:
+                            group = check_name(name).group(1, 2)
+                            stamp = time.mktime(time.strptime(name.split("-", 3)[3].split(".")[0],
+                                                              "%Y_%m_%d-%H_%M_%S"))
+                            newest[group] = max(newest.get(group, (0, "")), (stamp, name))
+                        report["checked"] += 1
+                    except errors as exc:
+                        issue("backup:" + error_code(exc), name)
+            except errors as exc:
+                issue("catalog:" + error_code(exc))
+
+            if hours:
+                for stamp, name in newest.values():
+                    if report["started"] - stamp > hours * 3600:
+                        report["overdue"] += 1
+                        issue("overdue", name)
+                if not newest and not report["errors"]:
+                    report["overdue"] = 1
+                    issue("empty")
+            threshold = self.req.get("cache_warn_gb", 0) * 10**9
+            if threshold and shutil.disk_usage(CACHE).free < threshold:
+                report["low_cache"] = True
+                issue("low-cache")
+            if orphans:
+                try:
+                    prefix = self.prefix + "dump/"
+                    pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
+                    for page in pages:
+                        for item in page.get("Contents", []):
+                            if not item["Key"].startswith(prefix):
+                                raise ValueError("Chave fora do escopo")
+                            key = item["Key"][len(prefix):]
+                            uid, _, name = key.partition("/")
+                            if not re.fullmatch("[0-9a-f]{32}", uid) or not ARCHIVE.fullmatch(name):
+                                continue
+                            if item["LastModified"].timestamp() > report["started"] - 86400:
+                                report["recent"] += 1
+                                continue
+                            # Reconsultar o índice, inclusive se mudou durante a paginação.
+                            try:
+                                meta = self.read(name, optional=True)
+                                if not meta or meta["upload"] != uid:
+                                    issue("unindexed", name, uid)
+                            except errors as exc:
+                                issue("index:" + error_code(exc), name)
+                    report["orphan_scan"] = "finished"
+                except errors as exc:
+                    report["orphan_scan"] = "incomplete"
+                    issue("dump:" + error_code(exc))
+
+            report.update(finished=int(time.time()), ok=not (report["errors"] or report["candidates"] or report["overdue"] or report["low_cache"]))
+            write_json(path, report)
+        return report
+
+    def _unlisted_cache_names(self, names):
+        # Uma varredura por limpeza, só se faltar índice. Não acumular o acervo
+        # remoto em memória. Um novo upload com o mesmo nome também veta a remoção.
+        absent = set(names)
+        for subdir in ("index/", "dump/"):
+            prefix = self.prefix + subdir
+            pages = self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=prefix)
+            complete = False
+            for page in pages:
+                require(page.get("Prefix") == prefix, "Listagem fora do prefixo do cache")
+                for item in page.get("Contents", []):
+                    key = item["Key"]
+                    require(isinstance(key, str) and key.startswith(prefix), "Objeto fora do prefixo do cache")
+                    leaf = key.rsplit("/", 1)[-1]
+                    absent.discard(leaf.removesuffix(".json") if subdir == "index/" else leaf)
+                complete = page.get("IsTruncated") is False
+            require(complete, "Listagem incompleta durante a limpeza do cache")
+        return absent
+
+    @staticmethod
+    def _missing_key(exc):
+        return (exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404
+                and exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"))
+
+    def _dump_missing(self, key):
+        try:
+            self.s3.head_object(Bucket=self.bucket, Key=key)
+        except ClientError as exc:
+            return self._missing_key(exc)
+        return False
+
+    def clean_cache(self, *, only=None):
+        hours = self.req.get("cache_ttl_hours", 24)
+        removed = 0
+        if hours <= 0 or not self.cache.is_dir() or self.cache.is_symlink():
+            return removed
+        cutoff = time.time() - hours * 3600
+        if only is not None:
+            check_name(only)
+            markers = {only: self.cache / (only + ".cache.json")}
+        else:
+            markers = {p.name.removesuffix(".cache.json"): p for p in self.cache.glob("*.cache.json")}
+        unlisted = None
+        for name, marker in markers.items():
+            if not ARCHIVE.fullmatch(name):
+                continue
+            dest = self.cache / name
+            try:
+                check_name(name)
+                fd = os.open(self.cache / (name + ".lock"), os.O_RDWR | os.O_NOFOLLOW)
+                with os.fdopen(fd, "r+") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    saved = read_sample(marker, validate(self.req))
+                    if not (type(saved.get("at")) is int and 0 < saved["at"] <= cutoff
+                            and saved["identity"] == cache_identity(dest)
+                            and re.fullmatch("[0-9a-f]{64}", saved["sha256"])):
+                        continue
+                    try:
+                        meta = self.read(name)
+                    except ClientError as exc:
+                        if not self._missing_key(exc):
+                            continue
+                        key = self.data(name, saved)
+                        if unlisted is None:
+                            unlisted = set()  # Em caso de falha, preservar os demais até a próxima execução.
+                            unlisted = self._unlisted_cache_names(markers)
+                        if name not in unlisted or not self._dump_missing(key):
+                            continue
+                    else:
+                        if saved["upload"] != meta["upload"] or saved["sha256"] != meta["sha256"]:
+                            continue
+                        self.verify(name, meta)
+                    if (cache_identity(dest) != saved["identity"] or file_in_use(dest)
+                            or read_sample(marker, validate(self.req)) != saved):
+                        continue
+                    dest.unlink()
+                    marker.unlink()
+                    removed += 1
+            except (OSError, ValueError, TypeError, KeyError, ClientError, BotoCoreError):
+                continue
+        return removed
+
+    def run(self, req):
+        op = req["action"]
+        if op == "cache-clean":
+            return self.clean_cache()
+        if op == "status":
+            self.refresh_usage(req)
+            stats = capacity(req)
+            return [stats["total"], stats["used"], stats["avail"]]
+        if op == "probe":
+            self.s3.list_objects_v2(Bucket=self.bucket, Prefix=self.prefix + "index/", MaxKeys=1)
+            return
+        if op == "list":
+            return self.listing(req.get("vmid"))
+        name = req["name"]
+        check_name(name)
+        if op == "commit":
+            return self.commit(name, req["meta"])
+        if op == "recover-check":
+            return self.check_recovery(name, req["upload"])
+        if op == "recover":
+            require(req["checked"]["meta"]["name"] == name, "Nome divergente")
+            return self.recover(req["checked"])
+        if op == "restore":
+            return self.restore(name)
+        meta = self.read(name)
+        if op == "info":
+            return meta
+        if op == "update":
+            attr = req["attribute"]
+            require(attr in ("notes", "protected"), "Atributo inválido")
+            meta[attr] = req["value"]
+            self.write(meta)
+            return
+        if op == "delete":
+            require(not meta["protected"], "Backup protegido")
+            if "upload" in req:
+                require(meta["upload"] == req["upload"], "Backup substituído durante retenção")
+            for key in (self.data(name, meta), self.index(name)):
+                self.s3.delete_object(Bucket=self.bucket, Key=key)
+            return
+        raise ValueError("Operação inválida")
+
+
+def maintenance(req):
+    root = CACHE / req["id"]
+    scope = validate(req)
+    op = req["action"]
+    plan = root / "audit-schedule.json"
+    if op == "audit-report":
+        report = read_sample(root / "audit.json", scope)
+        require(report, "Nenhum relatório disponível para este destino neste nó")
+        return report
+    if op == "audit-off":
+        plan.unlink(missing_ok=True)
+        return {"scheduled": False}
+    if op == "audit-daily":
+        settings = private_json(plan)
+        require(settings.get("scope") == scope, "Destino alterado. Reconfigure a auditoria")
+    else:
+        settings = dict(scope=scope, full=bool(req.get("full")), orphans=bool(req.get("orphans")))
+    if op == "audit-on":
+        stored_keys(req)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_json(plan, settings)
+        return dict(scheduled=True, full=settings["full"], orphans=settings["orphans"])
+    return Store(req).audit(settings["full"], settings["orphans"])
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    credentials_parser = commands.add_parser("credentials")
+    credentials_parser.add_argument("id")
+    for field in ("endpoint", "region", "bucket", "prefix"):
+        credentials_parser.add_argument("--" + field, required=True)
+    credentials_parser.add_argument("--style", choices=["path", "virtual"], default="path")
+    credentials_parser.add_argument("--replace", action="store_true")
+    modes = credentials_parser.add_mutually_exclusive_group()
+    modes.add_argument("--stdin", action="store_true", help="Chaves em duas linhas via pipe")
+    modes.add_argument("--google-oauth", action="store_true", help="Conta Google configurada em cada nó")
+    commands.add_parser("rpc")
+    args = parser.parse_args()
+    if args.command == "credentials":
+        credentials(args)
+    else:
+        req = json.load(sys.stdin)
+        if req["action"] in ("credential-info", "credential-test", "credential-add", "credential-replace",
+                             "credential-probe"):
+            result = credential_request(req)
+        elif req["action"] in ("audit", "audit-on", "audit-off", "audit-daily", "audit-report"):
+            result = maintenance(req)
+        elif req["action"] == "age-check":
+            validate(req)
+            age_identity(req, req["age_recipient"])
+            result = True
+        elif req["action"] == "upload":
+            def stalled(*_):
+                raise TimeoutError("Envio sem progresso por 15 minutos. Confira as pendências.")
+            signal.signal(signal.SIGALRM, stalled)
+            signal.alarm(IDLE_SECONDS)
+            try:
+                result = upload_request(req)
+            finally:
+                signal.alarm(0)
+        elif req["action"] == "dashboard":
+            result = dashboard(req)
+        elif req["action"] == "pending":
+            result = pending(req)
+        elif req["action"] == "ack":
+            check_name(req["name"])
+            path = job_folder(req["job"]) / (req["name"] + ".upload.json")
+            saved = load_transfer(req, path)
+            require(saved["meta"] == req["meta"], "Registro de envio divergente")
+            os.replace(path, path.with_suffix(".confirmed"))
+            if saved.get("recipient"):
+                (path.parent / (req["name"] + ".age")).unlink(missing_ok=True)
+            result = True
+        elif req["action"] == "cache-admit":
+            result = admit_backup(req)
+        elif req["action"] == "capacity":
+            result = capacity(req, details=True)
+        else:
+            result = Store(req).run(req)
+        print(json.dumps({"result": result}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ClientError as exc:
+        sys.exit("S3: " + str(exc.response["Error"]["Code"]) + " em " + exc.operation_name)
+    except (OSError, ValueError) as exc:
+        sys.exit("S3 Compatible: " + str(exc))
+    except Exception as exc:
+        sys.exit("S3 Compatible: " + type(exc).__name__)

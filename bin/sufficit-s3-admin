@@ -1,0 +1,108 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: MIT-0
+use strict;
+use warnings;
+use PVE::Cluster;
+use PVE::INotify;
+use PVE::SSHInfo;
+use PVE::Storage;
+use JSON::PP qw(decode_json encode_json);
+
+die "root required\n" if $>;
+$ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
+PVE::Cluster::cfs_update();
+my $cfg = PVE::Storage::config();
+my $local = PVE::INotify::nodename();
+sub maintenance { return PVE::Storage::Custom::SufficitS3Plugin::_maintenance(@_) }
+
+sub rpc { return PVE::Storage::Custom::SufficitS3Plugin::_rpc(@_) }
+
+sub enabled {
+    my ($id) = @_;
+    my $store = $cfg->{ids}->{$id};
+    die "Storage S3 indisponível no nó\n" unless $store && $store->{type} eq 'sufficits3'
+        && PVE::Storage::storage_check_enabled($cfg, $id, $local, 1);
+    return $store;
+}
+
+if ($ARGV[0] eq 'pending' || $ARGV[0] eq 'retry') {
+    my ($op, $id, $job, $name) = @ARGV;
+    die "Uso: pending ID | retry ID JOB ARQUIVO\n" if @ARGV != ($op eq 'pending' ? 2 : 4);
+    my $store = enabled($id);
+    if ($op eq 'pending') {
+        print encode_json(rpc($store, $id, 'pending')), "\n";
+        exit 0;
+    }
+    print encode_json(maintenance($store, $id, 'retry', job => $job, name => $name)), "\n";
+    exit 0;
+}
+
+if ($ARGV[0] eq 'audit-daily') {
+    my $op = $ARGV[0];
+    my $failed = 0;
+    for my $id (sort keys %{$cfg->{ids}}) {
+        next unless $cfg->{ids}->{$id}->{type} eq 'sufficits3';
+        next unless -f "/var/cache/sufficit-s3/$id/audit-schedule.json";
+        next unless PVE::Storage::storage_check_enabled($cfg, $id, $local, 1);
+        eval {
+            my $report = maintenance(enabled($id), $id, $op);
+            die "Verifique audit-report\n" if !$report->{ok};
+        };
+        if ($@) {
+            $failed = 1;
+            warn "S3 $op: $id: $@";
+        }
+    }
+    exit $failed;
+}
+
+if ($ARGV[0] =~ /\Aaudit(?:-on|-off|-report)?\z/) {
+    my ($op, $id, @flags) = @ARGV;
+    die "Uso: audit|audit-on ID [--full] [--orphans] | audit-off|audit-report ID\n"
+        if !defined($id) || (@flags && $op ne 'audit' && $op ne 'audit-on')
+        || grep { $_ ne '--full' && $_ ne '--orphans' } @flags;
+    my %flags = map { $_ => 1 } @flags;
+    my $report = maintenance(enabled($id), $id, $op, full => $flags{'--full'}, orphans => $flags{'--orphans'});
+    print encode_json($report), "\n";
+    exit(($op eq 'audit' || $op eq 'audit-report') && !$report->{ok} ? 1 : 0);
+}
+
+if ($ARGV[0] eq 'clean') {
+    for my $id (sort keys %{$cfg->{ids}}) {
+        my $store = $cfg->{ids}->{$id};
+        next unless $store->{type} eq 'sufficits3' && ($store->{'ss3-cache-ttl-hours'} // 24);
+        next unless PVE::Storage::storage_check_enabled($cfg, $id, $local, 1);
+        next unless -d "/var/cache/sufficit-s3/$id/restore";
+        eval { rpc($store, $id, 'cache-clean') };
+        warn "S3 cache check failed for $id\n" if $@;
+    }
+    exit 0;
+}
+
+# Somente dados do próprio cluster geram destinos SSH. Não recebe segredos.
+die "unknown operation\n" unless $ARGV[0] eq 'nodes';
+my $request = decode_json(scalar <STDIN>);
+my $store = $cfg->{ids}->{$request->{id}};
+if ($store) {
+    die "wrong storage type\n" if $store->{type} ne 'sufficits3';
+    for my $field (qw(endpoint bucket prefix region style)) {
+        die "different destination\n"
+            if ($store->{"ss3-$field"} // 'path') ne $request->{$field};
+    }
+}
+my $members = PVE::Cluster::get_members() // {};
+my $restriction = $request->{nodes} // ($store && $store->{nodes});
+my @nodes = $restriction && keys %$restriction ? keys %$restriction : @{PVE::Cluster::get_nodelist()};
+my %result;
+for my $node (sort @nodes) {
+    if ($node eq $local) {
+        $result{$node} = [];
+    } elsif ($members->{$node} && $members->{$node}->{online}) {
+        $result{$node} = PVE::SSHInfo::ssh_info_to_command(
+            PVE::SSHInfo::get_ssh_info($node), '-o', 'StrictHostKeyChecking=yes',
+            '-o', 'ConnectTimeout=4', '-T');
+    } else {
+        $result{$node} = undef;
+    }
+}
+print encode_json(\%result);

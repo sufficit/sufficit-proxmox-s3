@@ -1,0 +1,11 @@
+Package: sufficit-proxmox-s3
+Version: @VERSION@
+Architecture: all
+Section: admin
+Priority: optional
+Maintainer: Sufficit <contato@sufficit.com.br>
+Depends: pve-manager (>= 9.0), libpve-storage-perl (>= 9.0), python3 (>= 3.11), ca-certificates, perl, python3-jwt (>= 2.0), python3-cryptography
+Recommends: cron | cron-daemon
+Suggests: age (>= 1.1)
+Description: Shared S3 backup storage for Proxmox VE
+ Native vzdump archives, synchronous upload and verified restore.

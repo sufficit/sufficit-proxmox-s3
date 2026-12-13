@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT-0
+set -eu
+case "$1" in
+    configure|triggered)
+        # Um modelo novo desconhecido não deve impedir a atualização do PVE.
+        /usr/sbin/sufficit-s3-manage refresh-ui ||
+            echo "S3 Compatible: confira o modelo da interface do Proxmox VE." >&2
+        ;;
+esac

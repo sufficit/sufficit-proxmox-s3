@@ -1,0 +1,33 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: MIT-0
+use strict;
+use warnings;
+use PVE::Storage;
+use PVE::Cluster;
+
+$ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
+my $id = $ENV{STOREID};
+if (defined $id && length $id) {
+    PVE::Cluster::cfs_update();
+    my $cfg = PVE::Storage::storage_config(PVE::Storage::config(), $id);
+    if ($cfg->{type} eq 'sufficits3') {
+        eval { PVE::Storage::Custom::SufficitS3Plugin->hook($cfg, $id, $ARGV[0], \%ENV) };
+        if (my $error = $@) {
+            PVE::Storage::Custom::SufficitS3Plugin::_notify($cfg, $id, 'Falha no backup');
+            die $error;
+        }
+        exit 0;
+    }
+}
+
+# Mantém o comportamento original para os outros storages.
+my $previous = '/etc/sufficit-s3/previous-hook';
+if (-f $previous) {
+    open my $fh, '<', $previous or die "open $previous: $!";
+    my $script = <$fh>;
+    chomp $script;
+    if (length $script) {
+        die "Invalid previous hook\n" unless $script =~ m{^/} && $script ne $0 && -x $script;
+        exec {$script} $script, @ARGV or die "exec $script: $!";
+    }
+}
