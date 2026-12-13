@@ -12,11 +12,12 @@ import uuid
 from unittest.mock import patch
 
 from moto import mock_aws
-from run import module
+from run import lab_processes, module
 
 
 class Maintenance(unittest.TestCase):
     def setUp(self):
+        self.enterContext(lab_processes())
         mock = mock_aws()
         mock.start()
         self.addCleanup(mock.stop)

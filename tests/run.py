@@ -94,6 +94,19 @@ def module(name):
     return obj
 
 
+def lab_processes():
+    # O runner sem privilégios não pode consultar os descritores de outros
+    # usuários. Isole a lista de processos e preserve os descritores reais.
+    iterdir = Path.iterdir
+
+    def entries(path):
+        if path == Path("/proc"):
+            return iter([path / str(os.getpid())])
+        return iterdir(path)
+
+    return patch.object(Path, "iterdir", entries)
+
+
 def check_manager(lab):
     manage = module("sufficit-s3-manage")
     manage.CONF = lab / "vzdump.conf"
@@ -322,7 +335,8 @@ my $id =""").replace("/etc/sufficit-s3/previous-hook", str(lab / "previous-hook"
     req = dict(scope, id="lab", name=name, action="restore")
     check_security(client, req, s3, key, name)
     check_capacity(client, req, size)
-    check_cache(client, req, s3)
+    with lab_processes():
+        check_cache(client, req, s3)
     assert not s3.list_multipart_uploads(Bucket=bucket).get("Uploads")
     check_diagnostics(client, req, key)
     check_capacity_commands(lab)
@@ -433,7 +447,9 @@ def check_cache(client, req, s3):
     reservation.unlink()
     assert client.Store(dict(req, cache_ttl_hours=0)).clean_cache() == 0
     with path.open("rb"):
+        assert client.file_in_use(path)
         assert store.clean_cache() == 0
+    assert not client.file_in_use(path)
     with open(str(path) + ".lock", "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         assert store.clean_cache() == 0
